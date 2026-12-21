@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
+from ._region import google_region
 from .control import center, quarter, region_km
 from .grid import KM_PER_DEGREE_LAT, BoundingBox, GridCell, generate_cells
 from .rpc.parser import ParsedPlace, parse_search_response
@@ -207,6 +208,7 @@ class SearchAPI:
                 longitude=longitude,
                 query=query,
                 language=self._language,
+                region=google_region(),
             ),
             response_type="json",
         )
@@ -253,6 +255,7 @@ class SearchAPI:
             offset,
             zoom,
             language=self._language,
+            region=google_region(),
         )
         logger.info(
             "Search: '%s' at (%.4f, %.4f) offset=%d zoom=%.1f", query, lat, lng, offset, zoom

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from ._region import google_region
 from .rpc.ids import hex_id_to_place_id, place_id_to_hex_id
 from .rpc.parser import ParsedPlace, parse_place_details_response
 from .rpc.pb_encoder import build_place_details_path
@@ -64,7 +65,10 @@ class PlacesAPI:
         logger.info("Fetching place: %s (%s)", place_id, hex_id)
         raw = await self._transport.get(
             path=build_place_details_path(
-                place_id=place_id, hex_id=hex_id, language=self._language
+                place_id=place_id,
+                hex_id=hex_id,
+                language=self._language,
+                region=google_region(),
             ),
             response_type="json",
         )

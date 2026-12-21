@@ -231,6 +231,7 @@ def build_place_details_path(
     longitude: float = 0.0,
     query: str = "",
     language: str = "en",
+    region: str = "us",
 ) -> str:
     """Build the ``/maps/preview/place`` request path for a place's details.
 
@@ -248,6 +249,7 @@ def build_place_details_path(
         longitude: Place longitude.
         query: Original search query (defaults to the name).
         language: Language code.
+        region: Two-letter country code (``gl=``).
 
     Returns:
         Path and query string, relative to ``https://www.google.com``.
@@ -283,7 +285,9 @@ def build_place_details_path(
         f"!34m5!7b1!10b1!14b1!15m1!1b0!37i785"
         f"!39s{encode_pb_string(name)}!40b1!41b1"
     )
-    return f"/maps/preview/place?authuser=0&hl={language}&gl=us&pb={pb}&q={quote(name, safe='')}"
+    return (
+        f"/maps/preview/place?authuser=0&hl={language}&gl={region}&pb={pb}&q={quote(name, safe='')}"
+    )
 
 
 def build_place_details_pb(place_id: str, language: str = "en") -> str:
