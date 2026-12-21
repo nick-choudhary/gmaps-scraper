@@ -66,6 +66,37 @@ class TestExtractEmails:
             "owner@gmail.com",
         ]
 
+    def test_ignores_addresses_in_css_and_js(self):
+        html = (
+            "<style>/* font by fonts@latofonts.com */</style>"
+            "<script>var dev = 'plugin@vendor.io';</script>"
+            "<p>hello@acmehvac.com</p>"
+        )
+        assert extract_emails(html) == ["hello@acmehvac.com"]
+
+    def test_keeps_json_ld_email(self):
+        html = (
+            '<script type="application/ld+json">{"@type":"LocalBusiness",'
+            '"email":"office@acmehvac.com"}</script>'
+        )
+        assert extract_emails(html) == ["office@acmehvac.com"]
+
+    def test_keeps_own_domain_email_inside_script(self):
+        # site builders (Wix, Next.js) keep page text in script JSON
+        html = '<script>window.__DATA__={"t":"Write to sales@acmehvac.com"}</script>'
+        assert extract_emails(html, website_url="https://www.acmehvac.com/") == [
+            "sales@acmehvac.com"
+        ]
+
+    def test_keeps_off_domain_mailto_with_website_context(self):
+        html = '<a href="mailto:acme.office@acmemail.net">Email</a>'
+        assert extract_emails(html, website_url="https://acmehvac.com") == [
+            "acme.office@acmemail.net"
+        ]
+
+    def test_mailto_without_at_sign_is_ignored(self):
+        assert extract_emails('<a href="mailto:">x</a>', website_url="https://a.com") == []
+
 
 class TestDecodeCfemail:
     def test_roundtrip(self):
@@ -132,6 +163,12 @@ class TestExtractSocialLinks:
 
     def test_no_links(self):
         assert extract_social_links("<p>No socials here</p>") == {}
+
+    def test_facebook_profile_id_kept(self):
+        html = '<a href="https://www.facebook.com/profile.php?id=100063612345678&ref=x">FB</a>'
+        assert extract_social_links(html)["facebook"] == (
+            "https://www.facebook.com/profile.php?id=100063612345678"
+        )
 
 
 class TestFindContactPages:
@@ -311,3 +348,108 @@ class TestContactBudget:
         assert places[0].contact_sources["emails"]["hello@first.example"] == (
             "https://first.example"
         )
+
+
+class _PageFetcher:
+    """Fetcher stand-in serving canned HTML per URL; records calls."""
+
+    def __init__(self, name, pages):
+        self.name = name
+        self.pages = pages
+        self.calls: list[str] = []
+
+    def is_available(self):
+        return True
+
+    async def open(self):
+        pass
+
+    async def close(self):
+        pass
+
+    async def fetch(self, url, timeout):
+        from gmaps.fetchers import FetchResult
+
+        self.calls.append(url)
+        html = self.pages.get(url.rstrip("/"))
+        if html is None:
+            return FetchResult(url=url, status="failed", error="HTTP 403", provider=self.name)
+        return FetchResult(url=url, text=html, provider=self.name)
+
+
+class TestRenderPass:
+    async def _run(self, http_pages, render_pages):
+        from gmaps.fetchers import FetcherChain
+
+        http = _PageFetcher("http", http_pages)
+        render = _PageFetcher("render", render_pages)
+        async with WebsiteContactExtractor(
+            fetcher_chain=FetcherChain([http]), render_fetcher=render
+        ) as ex:
+            info = await ex.extract("https://acme.com")
+        return info, render
+
+    async def test_skipped_when_http_found_email(self):
+        info, render = await self._run({"https://acme.com": "<p>hi@acme.com</p>"}, {})
+        assert info.emails == ["hi@acme.com"]
+        assert render.calls == [] and info.used_render is False
+
+    async def test_used_when_http_found_no_email(self):
+        info, render = await self._run(
+            {"https://acme.com": "<div id=app></div>"},
+            {"https://acme.com": "<p>Email hi@acme.com</p>"},
+        )
+        assert info.emails == ["hi@acme.com"]
+        assert render.calls == ["https://acme.com"] and info.used_render is True
+
+    async def test_rendered_homepage_clears_http_error(self):
+        info, _ = await self._run({}, {"https://acme.com": "<p>hi@acme.com</p>"})
+        assert info.emails == ["hi@acme.com"] and info.error == ""
+
+    async def test_http_error_kept_when_render_also_fails(self):
+        info, _ = await self._run({}, {})
+        assert info.emails == [] and "403" in info.error
+
+    async def test_render_follows_contact_page(self):
+        info, _ = await self._run(
+            {"https://acme.com": "<p>nothing</p>"},
+            {
+                "https://acme.com": '<a href="/contact">Contact</a>',
+                "https://acme.com/contact": "<p>office@acme.com</p>",
+            },
+        )
+        assert info.emails == ["office@acme.com"]
+        assert info.email_sources["office@acme.com"] == "https://acme.com/contact"
+
+
+class _RedirectFetcher(_PageFetcher):
+    """Serves pages and reports the homepage as redirected to another domain."""
+
+    def __init__(self, pages, redirect_to):
+        super().__init__("http", pages)
+        self.redirect_to = redirect_to
+
+    async def fetch(self, url, timeout):
+        result = await super().fetch(url, timeout)
+        if result.ok and url.rstrip("/") == "https://davidcreechmd.com":
+            result.final_url = self.redirect_to
+        return result
+
+
+class TestRedirectedSite:
+    async def test_redirect_target_domain_counts_as_own(self):
+        from gmaps.fetchers import FetcherChain
+
+        http = _RedirectFetcher(
+            {
+                "https://davidcreechmd.com": (
+                    '<p>alicia@creechmd.com</p><a href="/contact-us">Contact</a>'
+                ),
+                "https://creechmd.com/contact-us": "<p>office@creechmd.com</p>",
+            },
+            redirect_to="https://creechmd.com/",
+        )
+        async with WebsiteContactExtractor(fetcher_chain=FetcherChain([http])) as ex:
+            info = await ex.extract("https://davidcreechmd.com")
+        assert info.emails == ["alicia@creechmd.com", "office@creechmd.com"]
+        assert "https://creechmd.com/contact-us" in http.calls

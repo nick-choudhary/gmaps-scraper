@@ -3,16 +3,25 @@
 import os
 from contextlib import contextmanager
 
+import pytest
+
+import gmaps.fetchers as fetchers_mod
 from gmaps.fetchers import (
+    ENV_BROWSER,
     ENV_FIRECRAWL_KEY,
+    ENV_SCRAPLING,
     ENV_TINYFISH_KEY,
     ContentFetcher,
     FetcherChain,
     FetchResult,
     FirecrawlFetcher,
     HTTPFetcher,
+    ScraplingBrowserFetcher,
+    ScraplingFetcher,
     TinyFishFetcher,
+    _from_scrapling,
     build_default_chain,
+    build_render_fetcher,
     extract_api_error,
     parse_firecrawl,
     parse_tinyfish,
@@ -26,7 +35,15 @@ _MANAGED_ENV = (
     "https_proxy",
     "HTTP_PROXY",
     "http_proxy",
+    ENV_SCRAPLING,
+    ENV_BROWSER,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_scrapling(monkeypatch):
+    """Chain tests see the same result whether or not scrapling is installed here."""
+    monkeypatch.setattr(fetchers_mod, "scrapling_installed", lambda: False)
 
 
 @contextmanager
@@ -223,3 +240,84 @@ class TestFetchResult:
         assert FetchResult(url="u", text="x").ok is True
         assert FetchResult(url="u", text="").ok is False
         assert FetchResult(url="u", text="x", status="failed").ok is False
+
+
+class _ScraplingResp:
+    def __init__(self, status=200, body=b"<html>hi</html>", headers=None, url="https://x.com/"):
+        self.status = status
+        self.body = body
+        self.headers = {"Content-Type": "text/html; charset=utf-8"} if headers is None else headers
+        self.url = url
+
+
+class TestScrapling:
+    def test_chain_puts_scrapling_before_basic_when_installed(self, monkeypatch):
+        monkeypatch.setattr(fetchers_mod, "scrapling_installed", lambda: True)
+        with env(**{"GMAPS_PROXY": "http://p:1"}):
+            chain = build_default_chain()
+        assert chain.active_names == ["proxy", "scrapling", "basic"]
+
+    def test_env_zero_skips_scrapling(self, monkeypatch):
+        monkeypatch.setattr(fetchers_mod, "scrapling_installed", lambda: True)
+        with env(**{ENV_SCRAPLING: "0"}):
+            chain = build_default_chain()
+        assert chain.active_names == ["basic"]
+
+    def test_response_maps_to_result(self):
+        r = _from_scrapling(ScraplingFetcher(), "https://x.com", _ScraplingResp(), 2_000_000)
+        assert r.ok and r.text == "<html>hi</html>" and r.provider == "scrapling"
+        assert r.final_url == "https://x.com/"
+
+    def test_response_caps_size(self):
+        r = _from_scrapling(ScraplingFetcher(), "https://x.com", _ScraplingResp(body=b"a" * 50), 10)
+        assert r.text == "a" * 10
+
+    def test_http_error_fails(self):
+        r = _from_scrapling(ScraplingFetcher(), "https://x.com", _ScraplingResp(status=403), 100)
+        assert not r.ok and r.error == "HTTP 403"
+
+    def test_non_html_fails(self):
+        resp = _ScraplingResp(headers={"content-type": "application/pdf"})
+        assert not _from_scrapling(ScraplingFetcher(), "https://x.com", resp, 100).ok
+
+    def test_empty_body_fails(self):
+        resp = _ScraplingResp(body=b"")
+        assert not _from_scrapling(ScraplingFetcher(), "https://x.com", resp, 100).ok
+
+    async def test_fetch_exception_falls_through(self):
+        async def boom(url, **kw):
+            raise TimeoutError("slow")
+
+        f = ScraplingFetcher()
+        f._get = boom
+        r = await f.fetch("https://x.com", timeout=5)
+        assert not r.ok and "TimeoutError" in r.error
+
+    async def test_fetch_passes_browser_options(self):
+        seen = {}
+
+        async def get(url, **kw):
+            seen.update(kw, url=url)
+            return _ScraplingResp()
+
+        f = ScraplingFetcher(proxy="http://p:9")
+        f._get = get
+        assert (await f.fetch("https://x.com", timeout=7)).ok
+        assert seen["impersonate"] == "chrome" and seen["stealthy_headers"] is True
+        assert seen["proxy"] == "http://p:9" and seen["timeout"] == 7
+
+
+class TestBuildRenderFetcher:
+    def test_off_by_default(self, monkeypatch):
+        monkeypatch.setattr(fetchers_mod, "scrapling_installed", lambda: True)
+        with env():
+            assert build_render_fetcher() is None
+
+    def test_on_with_env(self, monkeypatch):
+        monkeypatch.setattr(fetchers_mod, "scrapling_installed", lambda: True)
+        with env(**{ENV_BROWSER: "1"}):
+            assert isinstance(build_render_fetcher(), ScraplingBrowserFetcher)
+
+    def test_env_without_scrapling_is_none(self):
+        with env(**{ENV_BROWSER: "1"}):
+            assert build_render_fetcher() is None

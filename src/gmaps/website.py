@@ -15,21 +15,21 @@ timeout tightens at runtime to shed the slow tail. No user configuration.
 """
 
 from __future__ import annotations
-import os
 
 import asyncio
 import logging
+import os
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 if TYPE_CHECKING:
     from .contacts import ContactExtractor
-    from .fetchers import FetcherChain
+    from .fetchers import ContentFetcher, FetcherChain
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +42,12 @@ MAILTO_RE = re.compile(r"""mailto:([^"'<>?\s]+)""", re.IGNORECASE)
 
 # Cloudflare email obfuscation: <a data-cfemail="hexstring">
 CFEMAIL_RE = re.compile(r'data-cfemail="([0-9a-fA-F]+)"')
+
+# Code blocks: their text is not page copy. CSS carries font-licence credits
+# (e.g. a type designer's gmail) and bundled JS carries library authors' addresses.
+_CODE_BLOCK_RE = re.compile(r"<(script|style|noscript|template)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+# JSON-LD is structured data the site publishes about itself, so its emails count.
+_JSONLD_RE = re.compile(r"""<script[^>]+application/ld\+json[^>]*>(.*?)</script\s*>""", re.I | re.S)
 
 # Domains/patterns that are never real contact emails
 _EMAIL_JUNK_DOMAINS = (
@@ -178,6 +184,18 @@ class ContactInfo:
     social_sources: dict[str, str] = field(default_factory=dict)
     error: str = ""
     used_model: bool = False  # True if the optional model extractor contributed
+    used_render: bool = False  # True if the optional browser pass contributed
+
+
+@dataclass
+class _Found:
+    """Contacts gathered so far for one site, across fetch passes."""
+
+    emails: list[str] = field(default_factory=list)
+    socials: dict[str, str] = field(default_factory=dict)
+    email_sources: dict[str, str] = field(default_factory=dict)
+    social_sources: dict[str, str] = field(default_factory=dict)
+    page_texts: list[str] = field(default_factory=list)
 
 
 # ── Pure extraction functions (unit-testable, no network) ──
@@ -225,15 +243,36 @@ def _email_matches_website(email: str, website_url: str) -> bool:
     )
 
 
+def _email_on_site_domain(email: str, website_url: str) -> bool:
+    """Same-domain custom address only (no consumer mailboxes)."""
+    domain = email.rsplit("@", 1)[1].lower()
+    host = (
+        (urlparse(normalize_website_url(website_url)).hostname or "").lower().removeprefix("www.")
+    )
+    return bool(host) and (
+        domain == host or domain.endswith("." + host) or host.endswith("." + domain)
+    )
+
+
 def extract_emails(html: str, *, website_url: str = "") -> list[str]:
-    """Extract deduplicated, filtered emails from HTML (order-preserving)."""
+    """Extract deduplicated, filtered emails from HTML (order-preserving).
+
+    Sources, in order: mailto links, Cloudflare-obfuscated spans, page text
+    outside script/style blocks, JSON-LD, and, when the website is known, the
+    site's own-domain addresses inside scripts (Wix and Next.js keep page copy
+    in script JSON). With a website, page-text addresses must be on the site's
+    domain or a consumer mailbox; a mailto link may point anywhere, since the
+    business chose to link it.
+    """
     found: list[str] = []
+    linked: set[str] = set()
 
     # mailto: first — highest signal
     for m in MAILTO_RE.findall(html):
-        candidate = m.strip()
+        candidate = unquote(m).strip()
         if EMAIL_RE.fullmatch(candidate):
             found.append(candidate)
+            linked.add(candidate.strip(".").lower())
 
     # Cloudflare-obfuscated
     for hex_str in CFEMAIL_RE.findall(html):
@@ -241,8 +280,12 @@ def extract_emails(html: str, *, website_url: str = "") -> list[str]:
         if decoded:
             found.append(decoded)
 
-    # Plain-text occurrences
-    found.extend(EMAIL_RE.findall(html))
+    # Plain-text occurrences, outside code blocks
+    found.extend(EMAIL_RE.findall(_CODE_BLOCK_RE.sub(" ", html)))
+    for block in _JSONLD_RE.findall(html):
+        found.extend(EMAIL_RE.findall(block))
+    if website_url:
+        found.extend(e for e in EMAIL_RE.findall(html) if _email_on_site_domain(e, website_url))
 
     result: list[str] = []
     seen: set[str] = set()
@@ -252,7 +295,7 @@ def extract_emails(html: str, *, website_url: str = "") -> list[str]:
             e
             and e not in seen
             and not _is_junk_email(e)
-            and (not website_url or _email_matches_website(e, website_url))
+            and (not website_url or e in linked or _email_matches_website(e, website_url))
         ):
             seen.add(e)
             result.append(e)
@@ -263,10 +306,14 @@ def _clean_social_url(url: str) -> str:
     """Normalize a social URL: strip tracking queries, fragments, trailing junk."""
     url = url.rstrip(").,;\"'")
     parsed = urlparse(url)
-    # Keep query only for WhatsApp (phone lives in ?phone=)
+    # Keep query only for WhatsApp (phone lives in ?phone=) and Facebook
+    # profile.php pages (the profile is ?id=; without it the URL is a dead end)
     keep_query = "whatsapp" in parsed.netloc or parsed.netloc == "wa.me"
     query = f"?{parsed.query}" if (keep_query and parsed.query) else ""
     path = parsed.path.rstrip("/")
+    if "facebook.com" in parsed.netloc and path.endswith("/profile.php"):
+        ids = parse_qs(parsed.query).get("id")
+        query = f"?id={ids[0]}" if ids else ""
     return f"{parsed.scheme}://{parsed.netloc}{path}{query}"
 
 
@@ -288,6 +335,10 @@ def extract_social_links(html: str) -> dict[str, str]:
             links[platform] = _clean_social_url(url)
             break
     return links
+
+
+def _host(url: str) -> str:
+    return (urlparse(url).hostname or "").lower().removeprefix("www.")
 
 
 def find_contact_pages(html: str, base_url: str, limit: int = 2) -> list[str]:
@@ -365,6 +416,7 @@ class WebsiteContactExtractor:
         proxy: str | None = None,
         fetcher_chain: FetcherChain | None = None,
         model_extractor: ContactExtractor | None = None,
+        render_fetcher: ContentFetcher | None = None,
     ):
         # None => auto-decided per batch in configure_for_batch(). Explicit
         # values are respected as overrides (low-level API only).
@@ -389,6 +441,11 @@ class WebsiteContactExtractor:
         # Optional Phase 2 model extractor; runs ONLY on the residual (sites the
         # regex pass found nothing on). None (default) = pure regex behaviour.
         self._model_extractor = model_extractor
+        # Optional browser pass, also residual-only: re-reads a site in a real
+        # browser when its HTTP pages gave no email (JavaScript-built pages, bot
+        # walls). If none is injected, GMAPS_CONTACTS_BROWSER=1 builds one.
+        self._render = render_fetcher
+        self._owns_render = render_fetcher is None
 
     # ── Auto-tuning ──
 
@@ -401,7 +458,9 @@ class WebsiteContactExtractor:
         thorough. Fully automatic; no user input.
         """
         n = max(1, n_sites)
-        concurrency = int(os.environ.get("GMAPS_CONTACTS_CONCURRENCY", 0)) or min(cls._MAX_CONCURRENCY, max(4, (n + 39) // 40))
+        concurrency = int(os.environ.get("GMAPS_CONTACTS_CONCURRENCY", 0)) or min(
+            cls._MAX_CONCURRENCY, max(4, (n + 39) // 40)
+        )
         if n <= 50:
             timeout, max_pages = 12.0, 3
         elif n <= 500:
@@ -451,18 +510,27 @@ class WebsiteContactExtractor:
             )
         if self._owns_chain:
             await self._chain.__aenter__()
+        if self._render is None and self._owns_render:
+            from .fetchers import build_render_fetcher
+
+            self._render = build_render_fetcher(max_html_bytes=self.max_html_bytes)
+            if self._render is not None:
+                await self._render.open()
         return self
 
     async def __aexit__(self, *args: object) -> None:
         if self._chain is not None and self._owns_chain:
             await self._chain.__aexit__(*args)
+        if self._render is not None and self._owns_render:
+            await self._render.close()
+            self._render = None
 
-    async def _fetch_html(self, url: str) -> str:
+    async def _fetch_html(self, url: str) -> tuple[str, str]:
         """Fetch a page's HTML via the provider chain.
 
         Raises on hard failure (so the caller records it per-page); returns
-        the page text (capped) on success. The chain already applies the
-        content-type / size checks in its HTTP fetchers.
+        (page text capped, URL after redirects) on success. The chain already
+        applies the content-type / size checks in its HTTP fetchers.
         """
         assert self._chain is not None, "Use 'async with WebsiteContactExtractor()'"
         t0 = time.monotonic()
@@ -470,7 +538,69 @@ class WebsiteContactExtractor:
         self._latencies.append(time.monotonic() - t0)
         if not result.ok:
             raise RuntimeError(result.error or "fetch failed")
-        return result.text[: self.max_html_bytes]
+        return result.text[: self.max_html_bytes], getattr(result, "final_url", "") or url
+
+    async def _render_html(self, url: str) -> tuple[str, str]:
+        """Fetch a page's HTML through the browser pass; raises on failure."""
+        assert self._render is not None
+        result = await self._render.fetch(url, timeout=self._base_timeout)
+        if not result.ok:
+            raise RuntimeError(result.error or "render failed")
+        return result.text[: self.max_html_bytes], getattr(result, "final_url", "") or url
+
+    async def _crawl(
+        self,
+        url: str,
+        fetch_html: Callable[[str], Awaitable[tuple[str, str]]],
+        info: ContactInfo,
+        found: _Found,
+    ) -> bool:
+        """Read the homepage plus likely contact pages into `found`.
+
+        Returns whether the homepage was fetched; on failure sets info.error.
+        Emails count as the site's own for both the listed URL and the one the
+        homepage redirects to (davidcreechmd.com -> creechmd.com).
+        """
+        pages: list[str] = [url]
+        site_urls = [url]
+        fetched = 0
+        home_ok = False
+        for i, page_url in enumerate(pages):
+            if fetched >= self.max_pages:
+                break
+            try:
+                html, final_url = await fetch_html(page_url)
+            except Exception as exc:  # noqa: BLE001 — never abort a batch
+                if i == 0:
+                    info.error = f"{type(exc).__name__}: {exc}"
+                logger.debug("Contact fetch failed for %s: %s", page_url, exc)
+                continue
+
+            fetched += 1
+            if i == 0:
+                home_ok = True
+                if _host(final_url) and _host(final_url) != _host(url):
+                    site_urls.append(final_url)
+            if page_url not in info.pages_fetched:
+                info.pages_fetched.append(page_url)
+            if not html:
+                continue
+            found.page_texts.append(html)
+
+            page_emails = [e for site in site_urls for e in extract_emails(html, website_url=site)]
+            for email in page_emails:
+                if email not in found.email_sources:
+                    found.emails.append(email)
+                    found.email_sources[email] = page_url
+            for platform, link in extract_social_links(html).items():
+                if platform not in found.socials:
+                    found.socials[platform] = link
+                    found.social_sources[platform] = page_url
+
+            # From the homepage, queue likely contact pages
+            if i == 0:
+                pages.extend(find_contact_pages(html, site_urls[-1], limit=self.max_pages - 1))
+        return home_ok
 
     async def extract(self, website_url: str) -> ContactInfo:
         """Extract contacts from one website (homepage + contact pages)."""
@@ -480,43 +610,23 @@ class WebsiteContactExtractor:
             info.error = "no website URL"
             return info
 
-        pages: list[str] = [url]
-        emails: list[str] = []
-        socials: dict[str, str] = {}
-        seen_emails: set[str] = set()
-        email_sources: dict[str, str] = {}
-        social_sources: dict[str, str] = {}
-        page_texts: list[str] = []
+        found = _Found()
+        await self._crawl(url, self._fetch_html, info, found)
 
-        for i, page_url in enumerate(pages):
-            if len(info.pages_fetched) >= self.max_pages:
-                break
-            try:
-                html = await self._fetch_html(page_url)
-            except Exception as exc:  # noqa: BLE001 — never abort a batch
-                if i == 0:
-                    info.error = f"{type(exc).__name__}: {exc}"
-                logger.debug("Contact fetch failed for %s: %s", page_url, exc)
-                continue
+        # Browser pass (opt-in): only when HTTP left no email. A rendered homepage
+        # clears an HTTP error, since the site did answer a real browser.
+        if self._render is not None and not found.emails:
+            n_emails, n_socials = len(found.emails), len(found.socials)
+            http_error = info.error
+            info.error = ""
+            if not await self._crawl(url, self._render_html, info, found):
+                info.error = http_error or info.error
+            info.used_render = len(found.emails) > n_emails or len(found.socials) > n_socials
 
-            info.pages_fetched.append(page_url)
-            if not html:
-                continue
-            page_texts.append(html)
-
-            for email in extract_emails(html, website_url=url):
-                if email not in seen_emails:
-                    seen_emails.add(email)
-                    emails.append(email)
-                    email_sources[email] = page_url
-            for platform, link in extract_social_links(html).items():
-                if platform not in socials:
-                    socials[platform] = link
-                    social_sources[platform] = page_url
-
-            # From the homepage, queue likely contact pages
-            if i == 0:
-                pages.extend(find_contact_pages(html, page_url, limit=self.max_pages - 1))
+        emails, socials = found.emails, found.socials
+        seen_emails = set(found.email_sources)
+        email_sources, social_sources = found.email_sources, found.social_sources
+        page_texts = found.page_texts
 
         # Phase 2 (opt-in): only when a model extractor is configured AND the
         # deterministic pass left a gap. Results are source-grounded inside the
