@@ -31,7 +31,7 @@
 ## Error Handling
 
 - Exception hierarchy in `exceptions.py`: `GMapsError` → `AuthError`, `RateLimitError`, `ParseError`, `NetworkError`, `TimeoutError`
-- Transport retries on 5xx and timeout, never on 429 (raise immediately)
+- Transport retries on 5xx and timeout, never on 429 (raise immediately). One exception: on an Apify proxy, a 429 is retried from a new exit IP (max 8)
 - Grid search wraps each cell in try/except, records error to `ScraperStats`, continues to next cell
 - Never swallow exceptions silently — always log at minimum
 

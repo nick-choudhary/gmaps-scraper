@@ -114,13 +114,33 @@ there are deliberately no user-facing knobs for it.
 Website content fetching (for contact extraction) uses a provider fallback
 chain that is auto-detected from the environment — no flags. Order: TinyFish
 Fetch (`TINYFISH_API_KEY`) → Firecrawl (`FIRECRAWL_API_KEY`) → proxied HTTP
-(`--proxy` / `GMAPS_PROXY` / `HTTPS_PROXY`) → basic direct HTTP (always on).
+(`--proxy` / `GMAPS_PROXY` / `HTTPS_PROXY`) → Scrapling HTTP (if the `scrapling`
+extra is installed) → basic direct HTTP (always on).
 With nothing configured it is the plain direct fetch, so default behaviour is
 unchanged. See `docs/content-fetching.md`.
 
 Three tools: `search`, `grid_search`, `place_details`. `search` and
 `grid_search` accept a `contacts` boolean to extract emails + social URLs
 from each result's website.
+
+## Environment variables
+
+All optional. Unset means the default behaviour.
+
+| Variable | Effect |
+| -------- | ------ |
+| `GMAPS_PROXY` | Same as `--proxy` on `collect`: Google requests and website fetches use it |
+| `GMAPS_GL` | Two-letter country for Google requests (default `us`) |
+| `GMAPS_MAX_DEPTH` | `collect`: how many times a dense mini-map cell may split (default 1) |
+| `GMAPS_SPLIT_MIN_LOCAL` | `collect`: also split a cell that finds at least this many new places |
+| `GMAPS_MINIMAP_BASE_ZOOM` | `collect`: start zoom for mini-maps; `auto` matches the cell size (default 16) |
+| `GMAPS_CONTACTS_DIRECT` | Any value: fetch business websites without the proxy |
+| `GMAPS_CONTACTS_CONCURRENCY` | Websites fetched at once (default: set from the batch size) |
+| `GMAPS_CONTACTS_SCRAPLING` | `0`: do not use Scrapling even when installed |
+| `GMAPS_CONTACTS_BROWSER` | `1`: re-read sites that gave no email in a headless browser (needs the `scrapling` extra and `scrapling install`) |
+
+On an Apify proxy (`proxy.apify.com`), a 429 is retried from up to 8 new exit IPs.
+Any other proxy, or none, raises `RateLimitError` at once.
 
 ## Output Format
 

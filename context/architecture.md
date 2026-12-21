@@ -17,7 +17,7 @@
 - `src/gmaps/_search.py` — `SearchAPI`. Owns search, place details, grid search, pagination. Builds pb= URLs, calls transport, returns parsed results.
 - `src/gmaps/rpc/parser.py` — `ParsedPlace` dataclass (49 fields) + all extraction logic. Pure functions, no I/O. Field indices as module constants.
 - `src/gmaps/rpc/decoder.py` — Anti-XSSI stripping, JSON/HTML response detection, blocked/auth page detection.
-- `src/gmaps/transport.py` — `HTTPTransport`. Owns UA rotation, jittered rate limiting, retry logic, cookie injection. The only module that touches the network.
+- `src/gmaps/transport.py` — `HTTPTransport`. Owns UA rotation, jittered rate limiting, retry logic, Apify proxy rotation on 429, cookie injection. The only module that touches the network.
 - `src/gmaps/grid.py` — `BoundingBox`, `GridCell`, `generate_cells()`. Pure geometry, no I/O.
 - `src/gmaps/_auth/session.py` — `CookieSession`. Owns the consent flow (google.com → consent → maps) and cookie persistence.
 - `src/gmaps/stats.py` — `ScraperStats`. Accumulates metrics during scraping runs.

@@ -194,6 +194,23 @@ Full diagnosis + plan: [discovery-scheduler-plan.md](discovery-scheduler-plan.md
 - [ ] **Decide `footprint_buffer` default** (1.5 vs 1.0) — needs one more city or a
   values call (max recall vs. much lower duplicates). Left at 1.5 for now.
 
+## Unmerged work brought into main (2026-12-21)
+
+- [x] PR #10: exact-match searches return their one result; sign-in and unreadable
+  responses fail at once; user text can no longer inject pb fields.
+- [x] PR #5: `gmaps place` / `client.places.get()` work again (the old request got HTTP
+  400). It was missed because only the enrichment path had been checked live and no test
+  covered `places.get()`.
+- [x] PR #14: consent cookie cache is private (0600), written atomically, consent cookies only.
+- [x] `agent37-proxy-env` (Nov 2026 cloud runs): proxy rotation on 429, density split,
+  auto zoom, seed mask, env overrides.
+- [x] Recovered from a server backup: `GMAPS_GL` and the website email extraction work
+  (code-block filtering, JSON-LD, Scrapling and browser fallback).
+- [x] Fixed while merging: rotation had widened the retry loop, so timeouts retried 11
+  times instead of 3; it also rewrote the username of non-Apify proxies.
+- [ ] Proxy rotation has only mock tests since that fix, no live Apify run.
+- PR #2 (rank grids) is deliberately left open.
+
 ## Next Up
 
 1. **Validate Strategy B live** on Atlanta chiropractors.
