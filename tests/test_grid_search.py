@@ -363,9 +363,7 @@ async def test_minimap_density_split_quarters_dense_view_before_120() -> None:
 @pytest.mark.asyncio
 async def test_minimap_density_split_skips_view_with_few_new_locals() -> None:
     bbox = BoundingBox(0.0, 0.0, 0.01, 0.01)
-    page1 = [
-        ParsedPlace(place_id=f"a{i}", latitude=0.005, longitude=0.005) for i in range(3)
-    ] + [
+    page1 = [ParsedPlace(place_id=f"a{i}", latitude=0.005, longitude=0.005) for i in range(3)] + [
         ParsedPlace(place_id=f"far{i}", latitude=5.0, longitude=5.0)
         for i in range(SearchAPI.MAX_PER_PAGE - 3)
     ]

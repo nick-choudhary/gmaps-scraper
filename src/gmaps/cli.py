@@ -10,10 +10,10 @@ Usage:
 
 from __future__ import annotations
 
-import os
 import asyncio
 import json
 import logging
+import os
 from collections.abc import Coroutine, Sequence
 from pathlib import Path
 from typing import Any, TypeVar
