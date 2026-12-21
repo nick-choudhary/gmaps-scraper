@@ -177,6 +177,46 @@ def choose_cell_size(bbox: BoundingBox, target_cells: int = 100) -> float:
     return size
 
 
+VIEWPORT_M_AT_ZOOM_16 = 6634.9
+
+
+def minimap_base_zoom(cell_size_km: float) -> float:
+    """UI zoom for each mini-map cell search. Env ``GMAPS_MINIMAP_BASE_ZOOM``.
+
+    Unset: 16 (the 6.6 km viewport). ``auto``: zoom in until the viewport is
+    1.2x the cell, so a page of 20 results lands mostly inside the cell instead
+    of in neighbouring cells that the footprint filter then drops. Clamped to
+    [16, 19]; cells larger than the zoom-16 viewport keep 16. A number: that zoom.
+    """
+    raw = os.environ.get("GMAPS_MINIMAP_BASE_ZOOM", "").strip().lower()
+    if not raw:
+        return 16.0
+    if raw == "auto":
+        zoom = 16.0 + math.log2(VIEWPORT_M_AT_ZOOM_16 / (1.2 * cell_size_km * 1000.0))
+        return round(min(19.0, max(16.0, zoom)), 2)
+    return float(raw)
+
+
+def seed_mask(resolved: dict[str, Any]) -> Callable[[float, float], bool] | None:
+    """Seed filter from a resolved location's ``seed_points`` ([lat, lon] pairs, e.g. ZIP
+    centroids) and ``seed_radius_km``: keep seed cells whose centre is within the radius of a
+    point. Rural counties are mostly empty land (2026-11 replay: within 10 km of a ZIP centroid
+    kept 97-100% of places). None unless both keys are set."""
+    points = [(float(a), float(b)) for a, b in resolved.get("seed_points") or ()]
+    radius = float(resolved.get("seed_radius_km") or 0)
+    if not points or radius <= 0:
+        return None
+
+    def keep(lat: float, lon: float) -> bool:
+        for a, b in points:
+            dx = math.radians(lon - b) * math.cos(math.radians((lat + a) / 2))
+            if 6371.0 * math.hypot(dx, math.radians(lat - a)) <= radius:
+                return True
+        return False
+
+    return keep
+
+
 def _place_key(place: ParsedPlace) -> str:
     return (
         place.place_id
@@ -216,6 +256,7 @@ class CollectionRunner:
         footprint_buffer: float = 1.5,
         minimap_max_pages: int = 6,
         minimap_max_depth: int = 1,
+        minimap_split_min_local: int | None = None,
         on_footprint_drop: Callable[[ParsedPlace], None] | None = None,
     ) -> None:
         # Diversity/gap-fill are optional coverage polish. Defaults off: live
@@ -237,6 +278,9 @@ class CollectionRunner:
         # context/discovery-scheduler-plan.md.
         self.minimap_max_pages = minimap_max_pages
         self.minimap_max_depth = minimap_max_depth
+        # None = split only saturated views; N = split any dense view (see
+        # minimap_grid_search split_min_local).
+        self.minimap_split_min_local = minimap_split_min_local
         self.on_footprint_drop = on_footprint_drop
         self.stats = ScraperStats()
         self.stats.total_requests = state.discovery_requests
@@ -295,13 +339,15 @@ class CollectionRunner:
             bbox=bbox,
             cell_size_km=self.state.cell_size_km,
             max_results=self.state.max_results,
-            base_zoom=16.0,
+            base_zoom=minimap_base_zoom(self.state.cell_size_km),
             max_pages=self.minimap_max_pages,
             # Allow one split level only when a cell is truly dense with locals.
             max_depth=self.minimap_max_depth,
+            split_min_local=self.minimap_split_min_local,
             filter_to_bbox=True,
             footprint_buffer=self.footprint_buffer,
             boundary_contains=fence,
+            seed_contains=seed_mask(self.state.resolved_location),
             stats=self.stats,
             skip_cell_keys=self.state.completed_cells,
             initial_seen_ids={_place_key(place) for place in places},
