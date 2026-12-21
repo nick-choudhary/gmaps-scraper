@@ -10,9 +10,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-import re
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -57,6 +57,10 @@ BASE_HEADERS: dict[str, str] = {
 }
 
 
+# Fresh Apify sessions (new exit IPs) to try for one request before giving up on a 429.
+_MAX_PROXY_ROTATIONS = 8
+
+
 def _pick_ua() -> str:
     """Return a random user-agent from the rotation pool."""
     return random.choice(_USER_AGENTS)
@@ -69,6 +73,26 @@ def _jitter(base_ms: float, pct: float = 0.3) -> float:
     """
     delta = base_ms * pct
     return base_ms + random.uniform(-delta, delta)
+
+
+def _fresh_apify_session(proxy: str | None) -> str | None:
+    """Return ``proxy`` with a new Apify session ID, or None if it is not an Apify proxy.
+
+    Apify keeps one exit IP per ``session-…`` username part. The other parts
+    (``groups-…``, ``country-…``) are kept. Other providers use the username
+    differently, so their URLs are never rewritten.
+    """
+    parts = urlsplit(proxy or "")
+    if parts.hostname != "proxy.apify.com" or not parts.username or not parts.password:
+        return None
+    kept = [
+        part
+        for part in parts.username.split(",")
+        if part != "auto" and not part.startswith("session-")
+    ]
+    username = ",".join([*kept, f"session-r{random.randint(10**8, 10**9)}"])
+    _, _, password_and_host = parts.netloc.partition(":")
+    return parts._replace(netloc=f"{username}:{password_and_host}").geturl()
 
 
 class HTTPTransport:
@@ -198,6 +222,31 @@ class HTTPTransport:
         if self._client is not None:
             self._client.headers.update(self._build_headers())
 
+    async def _rotate_proxy_session(self) -> bool:
+        """Switch to a new Apify exit IP. Returns False if the proxy cannot rotate."""
+        proxy = _fresh_apify_session(self.proxy)
+        if proxy is None:
+            return False
+        self.proxy = proxy
+        # Not closed: concurrent requests may still be running on the old client.
+        self._client = None
+        await self.open()
+        return True
+
+    async def _send(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        """Send one request, retrying a 429 from new exit IPs on an Apify proxy."""
+        rotations = 0
+        while True:
+            response = await self.client.request(method, path, **kwargs)
+            self._last_request_time = time.monotonic()
+            self._request_count += 1
+            if response.status_code != 429 or rotations >= _MAX_PROXY_ROTATIONS:
+                return response
+            if not await self._rotate_proxy_session():
+                return response
+            rotations += 1
+            await asyncio.sleep(1 + random.random() * 2 * rotations)
+
     async def get(
         self,
         path: str,
@@ -232,25 +281,14 @@ class HTTPTransport:
             request_headers.update(headers)
 
         last_error: Exception | None = None
-        rl_tries = 0
-        for attempt in range(self.max_retries + 8):
+        for attempt in range(self.max_retries):
             try:
-                response = await self.client.get(
+                response = await self._send(
+                    "GET",
                     path,
                     params=params,
                     headers=request_headers,
                 )
-                self._last_request_time = time.monotonic()
-                self._request_count += 1
-
-                if response.status_code == 429 and rl_tries < 8 and self.proxy:
-                    # Rotate to a fresh proxy IP (new Apify session + new connection) and retry.
-                    rl_tries += 1
-                    self.proxy = re.sub(r"//[^:@/]+:", f"//session-r{random.randint(10**8, 10**9)}:", self.proxy, count=1)
-                    self._client = None  # old client left for GC; in-flight requests on it finish
-                    await self.open()
-                    await asyncio.sleep(1 + random.random() * 2 * rl_tries)
-                    continue
 
                 if response.status_code == 429:
                     retry_after = _parse_retry_after(response.headers.get("retry-after"))
@@ -363,27 +401,16 @@ class HTTPTransport:
             json_data = None
 
         last_error: Exception | None = None
-        rl_tries = 0
-        for attempt in range(self.max_retries + 8):
+        for attempt in range(self.max_retries):
             try:
-                response = await self.client.post(
+                response = await self._send(
+                    "POST",
                     path,
                     content=content,
                     json=json_data,
                     params=params,
                     headers=request_headers,
                 )
-                self._last_request_time = time.monotonic()
-                self._request_count += 1
-
-                if response.status_code == 429 and rl_tries < 8 and self.proxy:
-                    # Rotate to a fresh proxy IP (new Apify session + new connection) and retry.
-                    rl_tries += 1
-                    self.proxy = re.sub(r"//[^:@/]+:", f"//session-r{random.randint(10**8, 10**9)}:", self.proxy, count=1)
-                    self._client = None  # old client left for GC; in-flight requests on it finish
-                    await self.open()
-                    await asyncio.sleep(1 + random.random() * 2 * rl_tries)
-                    continue
 
                 if response.status_code == 429:
                     retry_after = _parse_retry_after(response.headers.get("retry-after"))
