@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from collections.abc import Coroutine, Sequence
 from pathlib import Path
 from typing import Any, TypeVar
@@ -20,6 +21,7 @@ from typing import Any, TypeVar
 import click
 
 from .client import GMapsClient
+from .rpc.ids import place_id_to_hex_id
 from .rpc.parser import ParsedPlace
 
 logger = logging.getLogger(__name__)
@@ -146,7 +148,7 @@ def _output_places(
 @click.option("--lang", default="en", help="Language code.")
 @click.option("--timeout", default=30.0, help="Request timeout seconds.")
 @click.option("--retries", default=3, help="Max retry attempts.")
-@click.option("--proxy", default=None, help="Proxy URL.")
+@click.option("--proxy", default=None, envvar="GMAPS_PROXY", help="Proxy URL.")
 @click.pass_context
 def main(
     ctx: click.Context,
@@ -435,6 +437,12 @@ def collect(
                 store=store,
                 state=state,
                 progress=lambda message: click.echo(message, err=True),
+                minimap_max_depth=int(os.environ.get("GMAPS_MAX_DEPTH", "1")),
+                minimap_split_min_local=(
+                    int(os.environ["GMAPS_SPLIT_MIN_LOCAL"])
+                    if os.environ.get("GMAPS_SPLIT_MIN_LOCAL")
+                    else None
+                ),
             )
             places, manifest = await runner.run()
 
@@ -445,8 +453,14 @@ def collect(
     _run_async(_collect())
 
 
+def _check_place_id(ctx: click.Context, param: click.Parameter, value: str) -> str:
+    if place_id_to_hex_id(value) is None:
+        raise click.BadParameter(f"{value!r} is not a ChIJ... place ID.")
+    return value
+
+
 @main.command()
-@click.argument("place_id")
+@click.argument("place_id", callback=_check_place_id)
 @click.option("--output", "-o", default=None, help="Output JSON file path.")
 @click.option("--enrich", is_flag=True, help="Use Phase 2 details endpoint.")
 @click.option("--cookies", default=None, help="Login cookie string or file path.")

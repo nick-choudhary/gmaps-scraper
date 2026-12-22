@@ -17,7 +17,7 @@
 - `src/gmaps/_search.py` — `SearchAPI`. Owns search, place details, grid search, pagination. Builds pb= URLs, calls transport, returns parsed results.
 - `src/gmaps/rpc/parser.py` — `ParsedPlace` dataclass (49 fields) + all extraction logic. Pure functions, no I/O. Field indices as module constants.
 - `src/gmaps/rpc/decoder.py` — Anti-XSSI stripping, JSON/HTML response detection, blocked/auth page detection.
-- `src/gmaps/transport.py` — `HTTPTransport`. Owns UA rotation, jittered rate limiting, retry logic, cookie injection. The only module that touches the network.
+- `src/gmaps/transport.py` — `HTTPTransport`. Owns UA rotation, jittered rate limiting, retry logic, Apify proxy rotation on 429, cookie injection. The only module that touches the network.
 - `src/gmaps/grid.py` — `BoundingBox`, `GridCell`, `generate_cells()`. Pure geometry, no I/O.
 - `src/gmaps/_auth/session.py` — `CookieSession`. Owns the consent flow (google.com → consent → maps) and cookie persistence.
 - `src/gmaps/stats.py` — `ScraperStats`. Accumulates metrics during scraping runs.
@@ -62,7 +62,7 @@ ParsedPlace → SearchAPI.place_details() → /maps/preview/place
 1. **Never use `br` (brotli) in Accept-Encoding** — httpx can't decode it without extra deps, causing silent empty responses
 2. **Never use `Sec-Fetch-Dest: document`** in API calls — Google returns HTML instead of JSON. Must use `empty`/`cors`.
 3. **Never stop grid search early** based on low-yield cells — randomized cell order means the next cell may be in an uncovered area
-4. **`data[0][1][0]` is metadata, not a business** — parsing starts at index 1
+4. **`data[0][1][0]` is metadata, not a business** — parsing starts at index 1, except for a query that names one place exactly: that place comes back alone in this slot and is kept when it has a name and an address
 5. **All field indices are in `parser.py` constants** — never hardcode indices in multiple files
 6. **`to_dict()` is the canonical output** — never expose raw dataclass `__dict__`
 7. **Zoom 16 is the optimal density level** — lower zoom shows fewer pins, higher shows too few results per cell

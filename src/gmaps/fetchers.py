@@ -10,16 +10,24 @@ Fallback order (first available wins per URL; each falls through on failure):
     1. TinyFish Fetch   — if TINYFISH_API_KEY is set
     2. Firecrawl Scrape — if FIRECRAWL_API_KEY is set
     3. Proxied HTTP     — if a proxy is configured
-    4. Basic HTTP       — always available (this is the pre-existing behaviour)
+    4. Scrapling HTTP   — if the `scrapling` extra is installed (GMAPS_CONTACTS_SCRAPLING=0 skips it)
+    5. Basic HTTP       — always available (this is the pre-existing behaviour)
 
-With no API keys and no proxy configured, the chain is exactly the basic
+With no API keys, no proxy and no Scrapling, the chain is exactly the basic
 direct-HTTP fetch that the scraper used before — so default behaviour is
 unchanged. All fetchers request HTML so downstream email/social extraction
 (which looks for `href=`/URLs in markup) works identically across providers.
+
+Separately, `build_render_fetcher()` returns a headless-browser fetcher
+(Scrapling StealthySession) when GMAPS_CONTACTS_BROWSER=1. It is not part of
+the chain: the contact extractor uses it only for sites whose HTTP pages gave
+no email, since it is ~10x slower and renders JavaScript-built pages.
 """
 
 from __future__ import annotations
 
+import asyncio
+import importlib.util
 import logging
 import os
 from dataclasses import dataclass
@@ -34,6 +42,10 @@ ENV_TINYFISH_KEY = "TINYFISH_API_KEY"
 ENV_FIRECRAWL_KEY = "FIRECRAWL_API_KEY"
 # Proxy: our own var first, then standard ones
 ENV_PROXY_VARS = ("GMAPS_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+# Scrapling (optional extra): "0" keeps it out of the chain even when installed
+ENV_SCRAPLING = "GMAPS_CONTACTS_SCRAPLING"
+# "1" turns on the headless-browser pass for sites the HTTP pass found no email on
+ENV_BROWSER = "GMAPS_CONTACTS_BROWSER"
 
 # Endpoints (verified against official OpenAPI specs, July 2026).
 # TinyFish "Fetch API" — server https://api.fetch.tinyfish.ai, path "/", X-API-Key.
@@ -299,6 +311,123 @@ class HTTPFetcher(ContentFetcher):
         )
 
 
+def scrapling_installed() -> bool:
+    """True when the optional `scrapling` package can be imported."""
+    return importlib.util.find_spec("scrapling") is not None
+
+
+def _from_scrapling(
+    fetcher: ContentFetcher, url: str, resp: Any, max_html_bytes: int
+) -> FetchResult:
+    """Turn a Scrapling Response into a FetchResult (same checks as HTTPFetcher)."""
+    status = int(getattr(resp, "status", 0) or 0)
+    if status >= 400:
+        return fetcher._fail(url, f"HTTP {status}")
+    headers = {str(k).lower(): str(v) for k, v in (getattr(resp, "headers", None) or {}).items()}
+    ctype = headers.get("content-type", "")
+    if ctype and "html" not in ctype and "text" not in ctype:
+        return fetcher._fail(url, f"non-HTML content-type: {ctype!r}")
+    body = getattr(resp, "body", b"") or b""
+    text = body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body)
+    if not text:
+        return fetcher._fail(url, "empty body")
+    return FetchResult(
+        url=url,
+        text=text[:max_html_bytes],
+        final_url=str(getattr(resp, "url", "") or url),
+        provider=fetcher.name,
+    )
+
+
+class ScraplingFetcher(ContentFetcher):
+    """Scrapling HTTP fetch: curl_cffi with a real Chrome TLS fingerprint and browser headers.
+
+    Gets past bot walls that reject plain httpx, at about the same cost (no browser).
+    Needs the optional extra: pip install "gmaps-scraper[scrapling]".
+    """
+
+    name = "scrapling"
+
+    def __init__(
+        self, proxy: str | None = None, max_html_bytes: int = 2_000_000, impersonate: str = "chrome"
+    ):
+        self.proxy = proxy
+        self.max_html_bytes = max_html_bytes
+        self.impersonate = impersonate
+        self._get: Any = None
+
+    def is_available(self) -> bool:
+        return scrapling_installed()
+
+    async def open(self) -> None:
+        if self._get is None:
+            from scrapling.fetchers import AsyncFetcher
+
+            self._get = AsyncFetcher.get
+
+    async def fetch(self, url: str, timeout: float) -> FetchResult:
+        assert self._get is not None
+        kwargs: dict[str, Any] = {
+            "timeout": timeout,
+            "retries": 1,
+            "impersonate": self.impersonate,
+            "stealthy_headers": True,
+        }
+        if self.proxy:
+            kwargs["proxy"] = self.proxy
+        try:
+            resp = await self._get(url, **kwargs)
+        except Exception as e:  # noqa: BLE001 — DNS, TLS, timeout: fall through
+            return self._fail(url, f"{type(e).__name__}: {e}")
+        return _from_scrapling(self, url, resp, self.max_html_bytes)
+
+
+class ScraplingBrowserFetcher(ContentFetcher):
+    """Headless Chromium through Scrapling's StealthySession; renders JavaScript.
+
+    About 10x slower than HTTP and 150-300 MB per open tab, so `max_pages` caps the
+    tabs open at once and extra fetches wait their turn. Needs the `scrapling` extra
+    plus `scrapling install` (browser download; system libraries need root).
+    """
+
+    name = "scrapling-browser"
+    _MIN_TIMEOUT = 20.0
+
+    def __init__(self, max_pages: int = 3, max_html_bytes: int = 2_000_000):
+        self.max_pages = max(1, max_pages)
+        self.max_html_bytes = max_html_bytes
+        self._session: Any = None
+        self._tabs = asyncio.Semaphore(self.max_pages)
+
+    def is_available(self) -> bool:
+        return scrapling_installed()
+
+    async def open(self) -> None:
+        if self._session is None:
+            from scrapling.fetchers import AsyncStealthySession
+
+            self._session = AsyncStealthySession(
+                headless=True, max_pages=self.max_pages, disable_resources=True, block_ads=True
+            )
+            await self._session.__aenter__()
+
+    async def close(self) -> None:
+        if self._session is not None:
+            await self._session.__aexit__(None, None, None)
+            self._session = None
+
+    async def fetch(self, url: str, timeout: float) -> FetchResult:
+        assert self._session is not None
+        async with self._tabs:
+            try:
+                resp = await self._session.fetch(
+                    url, timeout=int(max(timeout, self._MIN_TIMEOUT) * 1000)
+                )
+            except Exception as e:  # noqa: BLE001
+                return self._fail(url, f"{type(e).__name__}: {e}")
+        return _from_scrapling(self, url, resp, self.max_html_bytes)
+
+
 # ── The chain ──
 
 
@@ -358,9 +487,10 @@ def build_default_chain(
 ) -> FetcherChain:
     """Construct the fallback chain from what is available in the environment.
 
-    Order: TinyFish → Firecrawl → Proxied HTTP → Basic HTTP. Providers whose
-    credentials/proxy are absent are skipped; Basic HTTP is always included as
-    the final fallback (this is the original direct-fetch behaviour).
+    Order: TinyFish → Firecrawl → Proxied HTTP → Scrapling HTTP → Basic HTTP.
+    Providers whose credentials/proxy/package are absent are skipped; Basic HTTP
+    is always included as the final fallback (this is the original direct-fetch
+    behaviour).
     """
     fetchers: list[ContentFetcher] = []
 
@@ -372,13 +502,28 @@ def build_default_chain(
     if firecrawl.is_available():
         fetchers.append(firecrawl)
 
-    resolved_proxy = _detect_proxy(proxy)
+    resolved_proxy = None if os.environ.get("GMAPS_CONTACTS_DIRECT") else _detect_proxy(proxy)
     if resolved_proxy:
         fetchers.append(
             HTTPFetcher(proxy=resolved_proxy, name="proxy", max_html_bytes=max_html_bytes)
         )
 
+    scrapling = ScraplingFetcher(max_html_bytes=max_html_bytes)
+    if os.environ.get(ENV_SCRAPLING, "") != "0" and scrapling.is_available():
+        fetchers.append(scrapling)
+
     # Always-present final fallback: basic direct HTTP.
     fetchers.append(HTTPFetcher(proxy=None, name="basic", max_html_bytes=max_html_bytes))
 
     return FetcherChain(fetchers)
+
+
+def build_render_fetcher(max_html_bytes: int = 2_000_000) -> ContentFetcher | None:
+    """The headless-browser fetcher when GMAPS_CONTACTS_BROWSER=1 and Scrapling is installed."""
+    if os.environ.get(ENV_BROWSER, "") != "1":
+        return None
+    browser = ScraplingBrowserFetcher(max_html_bytes=max_html_bytes)
+    if not browser.is_available():
+        logger.warning("%s=1 but scrapling is not installed; browser pass off", ENV_BROWSER)
+        return None
+    return browser

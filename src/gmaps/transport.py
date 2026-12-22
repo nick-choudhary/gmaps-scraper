@@ -12,11 +12,14 @@ import logging
 import random
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 from .exceptions import (
+    AuthError,
     NetworkError,
+    ParseError,
     RateLimitError,
     TimeoutError,
 )
@@ -54,6 +57,10 @@ BASE_HEADERS: dict[str, str] = {
 }
 
 
+# Fresh Apify sessions (new exit IPs) to try for one request before giving up on a 429.
+_MAX_PROXY_ROTATIONS = 8
+
+
 def _pick_ua() -> str:
     """Return a random user-agent from the rotation pool."""
     return random.choice(_USER_AGENTS)
@@ -66,6 +73,26 @@ def _jitter(base_ms: float, pct: float = 0.3) -> float:
     """
     delta = base_ms * pct
     return base_ms + random.uniform(-delta, delta)
+
+
+def _fresh_apify_session(proxy: str | None) -> str | None:
+    """Return ``proxy`` with a new Apify session ID, or None if it is not an Apify proxy.
+
+    Apify keeps one exit IP per ``session-…`` username part. The other parts
+    (``groups-…``, ``country-…``) are kept. Other providers use the username
+    differently, so their URLs are never rewritten.
+    """
+    parts = urlsplit(proxy or "")
+    if parts.hostname != "proxy.apify.com" or not parts.username or not parts.password:
+        return None
+    kept = [
+        part
+        for part in parts.username.split(",")
+        if part != "auto" and not part.startswith("session-")
+    ]
+    username = ",".join([*kept, f"session-r{random.randint(10**8, 10**9)}"])
+    _, _, password_and_host = parts.netloc.partition(":")
+    return parts._replace(netloc=f"{username}:{password_and_host}").geturl()
 
 
 class HTTPTransport:
@@ -195,6 +222,31 @@ class HTTPTransport:
         if self._client is not None:
             self._client.headers.update(self._build_headers())
 
+    async def _rotate_proxy_session(self) -> bool:
+        """Switch to a new Apify exit IP. Returns False if the proxy cannot rotate."""
+        proxy = _fresh_apify_session(self.proxy)
+        if proxy is None:
+            return False
+        self.proxy = proxy
+        # Not closed: concurrent requests may still be running on the old client.
+        self._client = None
+        await self.open()
+        return True
+
+    async def _send(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        """Send one request, retrying a 429 from new exit IPs on an Apify proxy."""
+        rotations = 0
+        while True:
+            response = await self.client.request(method, path, **kwargs)
+            self._last_request_time = time.monotonic()
+            self._request_count += 1
+            if response.status_code != 429 or rotations >= _MAX_PROXY_ROTATIONS:
+                return response
+            if not await self._rotate_proxy_session():
+                return response
+            rotations += 1
+            await asyncio.sleep(1 + random.random() * 2 * rotations)
+
     async def get(
         self,
         path: str,
@@ -215,6 +267,8 @@ class HTTPTransport:
 
         Raises:
             RateLimitError: On 429 or blocked response.
+            AuthError: On a sign-in page (not retried).
+            ParseError: On a body that cannot be decoded (not retried).
             NetworkError: On connection failures after retries.
             TimeoutError: On timeout.
         """
@@ -229,13 +283,12 @@ class HTTPTransport:
         last_error: Exception | None = None
         for attempt in range(self.max_retries):
             try:
-                response = await self.client.get(
+                response = await self._send(
+                    "GET",
                     path,
                     params=params,
                     headers=request_headers,
                 )
-                self._last_request_time = time.monotonic()
-                self._request_count += 1
 
                 if response.status_code == 429:
                     retry_after = _parse_retry_after(response.headers.get("retry-after"))
@@ -259,7 +312,10 @@ class HTTPTransport:
                 response.raise_for_status()
                 return _decode(response.text, response_type=response_type)
 
-            except RateLimitError:
+            except (RateLimitError, AuthError, ParseError):
+                # Google answered: a block page, a sign-in wall or a body we cannot read.
+                # Retrying gets the same answer, and wrapping it as NetworkError would hide
+                # a format change behind "network trouble".
                 raise
 
             except httpx.TimeoutException as e:
@@ -347,15 +403,14 @@ class HTTPTransport:
         last_error: Exception | None = None
         for attempt in range(self.max_retries):
             try:
-                response = await self.client.post(
+                response = await self._send(
+                    "POST",
                     path,
                     content=content,
                     json=json_data,
                     params=params,
                     headers=request_headers,
                 )
-                self._last_request_time = time.monotonic()
-                self._request_count += 1
 
                 if response.status_code == 429:
                     retry_after = _parse_retry_after(response.headers.get("retry-after"))
@@ -373,7 +428,7 @@ class HTTPTransport:
                 response.raise_for_status()
                 return _decode(response.text, response_type=response_type)
 
-            except RateLimitError:
+            except (RateLimitError, AuthError, ParseError):
                 raise
 
             except httpx.TimeoutException as e:

@@ -29,6 +29,7 @@ dependencies = [
 [project.optional-dependencies]
 browser = ["playwright>=1.40.0,<2"]
 mcp = ["mcp>=0.9.0,<2"]
+scrapling = ["scrapling[fetchers]>=0.5,<0.6"]
 dev = [
     "pytest>=8.0.0,<10",
     "pytest-asyncio>=0.23.0,<2",
@@ -57,6 +58,11 @@ packages = ["src/gmaps"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 asyncio_mode = "auto"
+
+[[tool.mypy.overrides]]
+# Optional extra, not installed for type checking.
+module = "scrapling.*"
+ignore_missing_imports = true
 
 [tool.ruff]
 target-version = "py310"

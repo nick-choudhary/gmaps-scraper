@@ -14,9 +14,10 @@ through to the next:
 1. **TinyFish Fetch** — used if `TINYFISH_API_KEY` is set
 2. **Firecrawl Scrape** — used if `FIRECRAWL_API_KEY` is set
 3. **Proxied HTTP** — used if a proxy is configured
-4. **Basic HTTP** — always available; the final fallback
+4. **Scrapling HTTP** — used if the `scrapling` extra is installed
+5. **Basic HTTP** — always available; the final fallback
 
-**Behavior preservation:** with no API keys and no proxy configured, the chain
+**Behavior preservation:** with no API keys, no proxy and no Scrapling, the chain
 is exactly `[basic]` — the same direct-HTTP fetch the scraper used before this
 feature. Turning nothing on changes nothing.
 
@@ -27,6 +28,8 @@ feature. Turning nothing on changes nothing.
 | TinyFish | `TINYFISH_API_KEY` env var | `X-API-Key` auth; returns clean page content |
 | Firecrawl | `FIRECRAWL_API_KEY` env var | `fc-...` Bearer key; `onlyMainContent=false` so footers/contact blocks are kept |
 | Proxy | `--proxy` CLI flag, or `GMAPS_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` env | Any httpx-compatible proxy URL |
+| Scrapling | `pip install "gmaps-scraper[scrapling]"` | Chrome TLS fingerprint, no browser; `GMAPS_CONTACTS_SCRAPLING=0` skips it |
+| Browser pass | `GMAPS_CONTACTS_BROWSER=1` + `scrapling install` | Not in the chain: only re-reads sites that gave no email; about 10x slower |
 
 Example:
 

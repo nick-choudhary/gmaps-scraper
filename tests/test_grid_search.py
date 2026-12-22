@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import unquote
 
 import pytest
 
-from gmaps._search import GridCellProgress, SearchAPI, SearchResult
+from gmaps._search import GridCellProgress, SearchAPI, SearchResult, _build_search_url
 from gmaps.grid import BoundingBox, generate_cells
 from gmaps.rpc.parser import ParsedPlace
+from gmaps.rpc.pb_encoder import build_autocomplete_pb, build_search_pb
 from gmaps.stats import ScraperStats
 
 
@@ -328,6 +330,60 @@ async def test_minimap_paginates_full_pages_but_does_not_split_before_120() -> N
 
 
 @pytest.mark.asyncio
+async def test_minimap_density_split_quarters_dense_view_before_120() -> None:
+    """split_min_local: a full page with enough new locals splits, no 120 needed."""
+    bbox = BoundingBox(0.0, 0.0, 0.01, 0.01)
+    page1 = [
+        ParsedPlace(place_id=f"a{i}", latitude=0.005, longitude=0.005)
+        for i in range(SearchAPI.MAX_PER_PAGE)
+    ]
+    page2 = [ParsedPlace(place_id="b0", latitude=0.005, longitude=0.005)]
+    children = [[ParsedPlace(place_id="child-new", latitude=0.006, longitude=0.006)], [], [], []]
+    api = FakeMiniMapAPI([page1, page2, *children])
+    stats = ScraperStats()
+
+    results = await api.minimap_grid_search(
+        "coffee",
+        bbox,
+        cell_size_km=100,
+        max_results=500,
+        shuffle_cells=False,
+        max_depth=1,
+        min_cell_km=0.01,
+        split_min_local=8,
+        stats=stats,
+    )
+
+    assert len(api.calls) == 6  # 2 parent pages + 4 children
+    assert all(call["zoom"] == 17.0 for call in api.calls[2:])
+    assert "child-new" in {place.place_id for place, _ in results}
+    assert stats.cells_saturated == 0
+
+
+@pytest.mark.asyncio
+async def test_minimap_density_split_skips_view_with_few_new_locals() -> None:
+    bbox = BoundingBox(0.0, 0.0, 0.01, 0.01)
+    page1 = [ParsedPlace(place_id=f"a{i}", latitude=0.005, longitude=0.005) for i in range(3)] + [
+        ParsedPlace(place_id=f"far{i}", latitude=5.0, longitude=5.0)
+        for i in range(SearchAPI.MAX_PER_PAGE - 3)
+    ]
+    api = FakeMiniMapAPI([page1, [], [], [], []])
+
+    await api.minimap_grid_search(
+        "coffee",
+        bbox,
+        cell_size_km=100,
+        max_results=500,
+        shuffle_cells=False,
+        max_depth=1,
+        min_cell_km=0.01,
+        split_min_local=8,
+    )
+
+    assert all(call["zoom"] == 16.0 for call in api.calls)
+
+
+@pytest.mark.asyncio
 async def test_minimap_saturated_120_splits_and_zooms_viewport() -> None:
     """~6 full pages (~120) → saturated → quarter + UI zoom+1 (viewport shrinks)."""
     bbox = BoundingBox(0.0, 0.0, 0.02, 0.02)
@@ -547,3 +603,90 @@ async def test_minimap_does_not_split_saturated_view_with_zero_local_uniques() -
     # First full page adds 0 local uniques → stop paging; no children spawned.
     assert len(api.calls) == 1
     assert stats.cells_saturated == 0  # never reached ~120 raw with early stop
+
+
+def test_minimap_base_zoom_env(monkeypatch):
+    from gmaps.collection import minimap_base_zoom
+
+    monkeypatch.delenv("GMAPS_MINIMAP_BASE_ZOOM", raising=False)
+    assert minimap_base_zoom(2.0) == 16.0
+    monkeypatch.setenv("GMAPS_MINIMAP_BASE_ZOOM", "auto")
+    assert 17.4 < minimap_base_zoom(2.0) < 17.5  # 2.4 km viewport for a 2 km cell
+    assert minimap_base_zoom(8.0) == 16.0  # never zooms out past 16
+    assert minimap_base_zoom(0.1) == 19.0
+    monkeypatch.setenv("GMAPS_MINIMAP_BASE_ZOOM", "17")
+    assert minimap_base_zoom(2.0) == 17.0
+
+
+@pytest.mark.asyncio
+async def test_minimap_seed_mask_searches_only_kept_seeds() -> None:
+    """A seed mask (e.g. near towns) skips seeds; the fence still filters results."""
+    bbox = BoundingBox(0.0, 0.0, 0.04, 0.04)
+    every = generate_cells(bbox, 1.0)
+    kept = [c for c in every if c.lat < 0.01]
+    assert 0 < len(kept) < len(every)
+    api = FakeMiniMapAPI([])
+
+    await api.minimap_grid_search(
+        "coffee",
+        bbox,
+        cell_size_km=1.0,
+        max_results=50,
+        boundary_contains=lambda _lat, _lng: True,
+        seed_contains=lambda lat, _lng: lat < 0.01,
+        shuffle_cells=False,
+    )
+
+    assert len(api.calls) == len(kept)
+    assert all(call["latitude"] < 0.01 for call in api.calls)
+
+
+@pytest.mark.asyncio
+async def test_minimap_seed_mask_that_keeps_nothing_searches_the_whole_fence() -> None:
+    """No seed near any town: search the full fenced grid rather than nothing."""
+    bbox = BoundingBox(0.0, 0.0, 0.04, 0.04)
+    api = FakeMiniMapAPI([])
+
+    await api.minimap_grid_search(
+        "coffee",
+        bbox,
+        cell_size_km=1.0,
+        max_results=50,
+        boundary_contains=lambda _lat, _lng: True,
+        seed_contains=lambda _lat, _lng: False,
+        shuffle_cells=False,
+    )
+
+    assert len(api.calls) == len(generate_cells(bbox, 1.0))
+
+
+def test_search_text_cannot_add_pb_fields() -> None:
+    url = _build_search_url("cafe!7i500!8i40", 30.2672, -97.7431)
+    # One string field, no injected !7i/!8i; the plain q= parameter is only URL-encoded.
+    assert unquote(url.split("&pb=", 1)[1]).startswith("!1scafe*217i500*218i40!4m8")
+    assert "&q=cafe%217i500%218i40&" in url
+
+
+class RecordingTransport:
+    def __init__(self) -> None:
+        self.paths: list[str] = []
+
+    async def get(self, path: str, **kwargs: Any) -> None:
+        self.paths.append(path)
+
+
+@pytest.mark.asyncio
+async def test_place_details_strings_cannot_add_pb_fields() -> None:
+    transport = RecordingTransport()
+    api = SearchAPI(transport)  # type: ignore[arg-type]
+    await api.place_details("ChIJ!x", "0x1:0x2", "/g/!y", "d!z", "Bar! *Two", query="q!w")
+    pb = unquote(transport.paths[0].split("&pb=", 1)[1].split("&q=", 1)[0])
+    for injected in ("!x", "!y", "!z", "!w", "! *"):
+        assert injected not in pb, injected
+    assert "!5sChIJ*21x!6sq*21w" in pb
+    assert "!39sBar*21 *2ATwo!40b1" in pb
+
+
+def test_encoded_pb_strings_cannot_add_pb_fields() -> None:
+    assert build_search_pb("cafe!5i21 *", 1.5, 2.5).startswith("!1m5!2scafe*215i21 *2A!3d1.5")
+    assert build_autocomplete_pb("bar!4d9").startswith("!1m4!2sbar*214d9!3d0.0")
